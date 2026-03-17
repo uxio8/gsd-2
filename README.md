@@ -173,6 +173,8 @@ gsd
 
 GSD also accepts `GSD_CLOUD_POOL_URL`, `GSD_CLOUD_POOL_TOKEN`, and `GSD_CLOUD_POOL_SLUG`. On startup it acquires a lease, translates the leased Codex auth into Pi's `openai-codex` OAuth format for the current session, renews while GSD is running, and releases the lease on exit. Your local `~/.gsd/agent/auth.json` stays untouched. If your current default model is unavailable, GSD prefers `openai-codex/gpt-5.4` automatically while the pool is active.
 
+When a pooled Codex account hits a usage limit or returns a known invalid-auth signal such as `deactivated_workspace` or `refresh_token_reused`, GSD completes that lease as exhausted, excludes the bad session, rotates to the next account in the same pool, and resumes the current auto-run.
+
 For always-on local use, GSD also auto-loads pool credentials from `~/.gsd/cloud-pool.env`. If that file does not exist, it tries the sibling repo secret file `../codex-pool-cloud/.secrets/friend_pool_use.env` automatically.
 
 If you want Codex `gpt-5.4` to use OpenAI's fast mode by default, add this to `~/.gsd/agent/settings.json`:

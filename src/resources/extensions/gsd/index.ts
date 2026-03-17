@@ -51,6 +51,7 @@ import {
   resolveAllSkillReferences,
 } from "./preferences.js";
 import { hasSkillSnapshot, detectNewSkills, formatSkillsXml } from "./skill-discovery.js";
+import { maybeRotateManagedCloudPoolProviderError } from "./cloud-pool-provider-error.js";
 import {
   resolveSlicePath, resolveSliceFile, resolveTaskFile, resolveTaskFiles, resolveTasksDir,
   relSliceFile, relSlicePath, relTaskFile,
@@ -420,20 +421,55 @@ export default function (pi: ExtensionAPI) {
     // instead of advancing. This preserves the conversation so the user
     // can inspect what happened, interact with the agent, or resume.
     const lastMsg = event.messages[event.messages.length - 1];
-    if (
-      lastMsg &&
+    const lastErrorMessage = lastMsg &&
       "stopReason" in lastMsg &&
       lastMsg.stopReason === "error" &&
-      typeof lastMsg.errorMessage === "string" &&
-      process.env.GSD_CLOUD_POOL_ACTIVE !== "1"
-    ) {
-      const retryAt = persistUsageLimitPause(process.cwd(), lastMsg.errorMessage);
-      if (retryAt) {
-        await pauseAuto(ctx, pi);
+      typeof lastMsg.errorMessage === "string"
+      ? lastMsg.errorMessage
+      : "";
+
+    if (lastErrorMessage) {
+      const rotationOutcome = await maybeRotateManagedCloudPoolProviderError(lastErrorMessage);
+      if (rotationOutcome) {
         ctx.ui.notify(
-          `Usage limit reached. Auto-mode paused until ${formatUsageLimitResumeTime(retryAt)}. Resume with /gsd auto after the window resets.`,
+          rotationOutcome === "usage_limited"
+            ? "Managed Codex pool hit a usage limit. Rotated to the next pooled account and resuming."
+            : "Managed Codex pool returned an invalid account or workspace. Rotated to the next pooled account and resuming.",
           "warning",
         );
+        pi.sendMessage(
+          {
+            customType: "gsd-auto-timeout-recovery",
+            content: "Continue execution.",
+            display: false,
+          },
+          { triggerTurn: true },
+        );
+        return;
+      }
+
+      const retryAt = persistUsageLimitPause(process.cwd(), lastErrorMessage);
+      if (retryAt) {
+        await pauseAuto(ctx, pi);
+        const cloudPoolRecoveryTracePath = join(process.cwd(), ".gsd", "cloud-pool-recovery.json");
+        const cloudPoolRecoveryHint =
+          process.env.GSD_CLOUD_POOL_ACTIVE === "1" && existsSync(cloudPoolRecoveryTracePath)
+            ? ` Cloud pool recovery failed; see ${cloudPoolRecoveryTracePath}.`
+            : "";
+        ctx.ui.notify(
+          `Usage limit reached. Auto-mode paused until ${formatUsageLimitResumeTime(retryAt)}.${cloudPoolRecoveryHint} Resume with /gsd auto after the window resets.`,
+          "warning",
+        );
+        return;
+      }
+
+      if (process.env.GSD_CLOUD_POOL_ACTIVE === "1") {
+        await pauseAuto(ctx, pi);
+        const cloudPoolRecoveryTracePath = join(process.cwd(), ".gsd", "cloud-pool-recovery.json");
+        const cloudPoolRecoveryHint = existsSync(cloudPoolRecoveryTracePath)
+          ? ` See ${cloudPoolRecoveryTracePath} for recovery details.`
+          : "";
+        ctx.ui.notify(`Managed Codex pool error paused auto-mode.${cloudPoolRecoveryHint}`, "warning");
         return;
       }
     }

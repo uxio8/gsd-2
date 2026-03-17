@@ -8,7 +8,7 @@ import { appendFileSync, mkdirSync, readFileSync, existsSync, unlinkSync } from 
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentDir, sessionsDir, authFilePath } from "../dist/app-paths.js";
-import { parseUsageLimitSignal, prepareCloudPoolSession } from "../dist/cloud-pool.js";
+import { parseAuthInvalidSignal, parseUsageLimitSignal, prepareCloudPoolSession } from "../dist/cloud-pool.js";
 import { buildResourceLoader, initResources } from "../dist/resource-loader.js";
 import { ensureManagedTools } from "../dist/tool-bootstrap.js";
 import { loadStoredEnvKeys } from "../dist/wizard.js";
@@ -77,7 +77,7 @@ async function promptAuto(session, reason) {
     return true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await maybeHandleUsageLimit(message, "prompt");
+    await maybeHandleProviderError(message, "prompt");
     log(`auto-command failed reason=${reason}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
     return false;
   }
@@ -174,31 +174,38 @@ function extractText(content) {
     .join("");
 }
 
-function maybeRotateOnUsageLimit(errorMessage) {
-  void maybeHandleUsageLimit(errorMessage, "stream");
+function maybeRotateCloudPoolProvider(errorMessage) {
+  void maybeHandleProviderError(errorMessage, "stream");
 }
 
-async function maybeHandleUsageLimit(errorMessage, source) {
+async function maybeHandleProviderError(errorMessage, source) {
   const signal = parseUsageLimitSignal(errorMessage);
-  if (!signal) return false;
+  const matchesAuthInvalid = !signal && cloudPoolSession.poolActive
+    ? !!parseAuthInvalidSignal(errorMessage)
+    : false;
+  if (!signal && !matchesAuthInvalid) return false;
   if (pendingUsageLimitWait) return true;
   if (usageLimitHandling) return usageLimitHandling;
 
   usageLimitHandling = (async () => {
     if (cloudPoolSession.poolActive) {
       try {
-        const rotated = await cloudPoolSession.rotateOnUsageLimit(errorMessage);
+        const rotated = signal
+          ? await cloudPoolSession.rotateOnUsageLimit(errorMessage)
+          : await cloudPoolSession.rotateOnAuthInvalid(errorMessage);
         if (rotated) {
           pendingUsageLimitWait = null;
           clearUsageLimitMarker(cwd);
-          pendingRelaunchReason = "usage-limit-rotate";
-          log(`usage-limit-rotated source=${source}`);
+          pendingRelaunchReason = signal ? "usage-limit-rotate" : "auth-invalid-rotate";
+          log(`${signal ? "usage-limit" : "auth-invalid"}-rotated source=${source}`);
           return true;
         }
       } catch (error) {
-        log(`usage-limit-rotation-failed ${error instanceof Error ? error.message : String(error)}`);
+        log(`${signal ? "usage-limit" : "auth-invalid"}-rotation-failed ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+
+    if (!signal) return false;
 
     const marker = writeUsageLimitMarker(cwd, signal);
     pendingUsageLimitWait = marker;
@@ -315,7 +322,7 @@ function subscribeSession(nextSession) {
       if (text) log(`message-complete ${text.replace(/\s+/g, " ").slice(0, 500)}`);
       if (event.message.stopReason === "error" && event.message.errorMessage) {
         log(`assistant-error ${event.message.errorMessage}`);
-        maybeRotateOnUsageLimit(event.message.errorMessage);
+        maybeRotateCloudPoolProvider(event.message.errorMessage);
         maybeScheduleContextReset(event.message.errorMessage);
       }
       return;
@@ -358,7 +365,7 @@ function subscribeSession(nextSession) {
     if (event.type === "error") {
       markActivity();
       log(`error ${event.error?.message ?? "unknown"}`);
-      maybeRotateOnUsageLimit(event.error?.message ?? "");
+      maybeRotateCloudPoolProvider(event.error?.message ?? "");
       maybeScheduleContextReset(event.error?.message ?? "");
     }
   } catch (error) {
@@ -553,7 +560,12 @@ while (true) {
     settledChecks = 0;
     consecutiveRelaunches = 0;
     const contextResetPending = Boolean(pendingSessionResetReason);
-    if (pendingSessionResetReason || reason.startsWith("idle-relaunch") || reason === "usage-limit-rotate") {
+    if (
+      pendingSessionResetReason ||
+      reason.startsWith("idle-relaunch") ||
+      reason === "usage-limit-rotate" ||
+      reason === "auth-invalid-rotate"
+    ) {
       if (contextResetPending && contextLimitRelaunches >= maxContextLimitRelaunchesPerUnit) {
         log(`headless-auto exit context-limit-blocked unit=${contextLimitUnitId ?? "unknown"} phase=${phase} task=${activeTask}`);
         await cleanupAndExit(1);

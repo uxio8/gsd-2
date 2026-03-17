@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { hostname } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -51,13 +51,31 @@ type UsageLimitSignal = {
   retryAt: Date | null
 }
 
+type AuthInvalidSignal = {
+  message: string
+}
+
 export interface PreparedCloudPoolSession {
   authStorage: AuthStorage
   poolActive: boolean
   preferredProvider: string | null
   rotateOnUsageLimit: (message: string) => Promise<boolean>
+  rotateOnAuthInvalid: (message: string) => Promise<boolean>
   cleanup: () => Promise<void>
 }
+
+type CloudPoolGlobal = typeof globalThis & {
+  __GSD_ACTIVE_CLOUD_POOL_SESSION?: PreparedCloudPoolSession
+}
+
+let activeCloudPoolSession: PreparedCloudPoolSession | null = null
+const minCloudPoolAccessTokenLifetimeMs = 5 * 60_000
+const maxCloudPoolLeaseAcquireAttempts = 6
+const cloudPoolLeaseAcquireBaseDelayMs = 250
+const cloudPoolLeaseAcquireMaxDelayMs = 1_000
+const cloudPoolRecoveryTraceFile = 'cloud-pool-recovery.json'
+const defaultCodexLeaseValidationBaseUrl = 'https://chatgpt.com/backend-api'
+const codexLeaseValidationTimeoutMs = 8_000
 
 function trimString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
@@ -86,6 +104,58 @@ function parseListEnv(value: string): string[] {
 
 function cloudPoolError(message: string): Error {
   return new Error(`GSD cloud pool: ${message}`)
+}
+
+export function getCloudPoolRecoveryTracePath(cwd: string): string {
+  return join(cwd, '.gsd', cloudPoolRecoveryTraceFile)
+}
+
+function clearCloudPoolRecoveryTrace(cwd: string): void {
+  const tracePath = getCloudPoolRecoveryTracePath(cwd)
+  if (existsSync(tracePath)) {
+    rmSync(tracePath, { force: true })
+  }
+}
+
+function writeCloudPoolRecoveryTrace(
+  cwd: string,
+  input: {
+    outcome: 'usage_limited' | 'auth_invalid'
+    message: string
+    previousLease: CloudPoolAcquireResponse | null
+    note: string
+    attempts: number
+    errors: string[]
+    poolId: string
+  },
+): string {
+  const tracePath = getCloudPoolRecoveryTracePath(cwd)
+  mkdirSync(dirname(tracePath), { recursive: true })
+  writeFileSync(
+    tracePath,
+    JSON.stringify({
+      detectedAt: new Date().toISOString(),
+      status: 'failed',
+      reason: input.outcome,
+      message: input.message,
+      poolId: input.poolId,
+      previousLeaseId: input.previousLease?.leaseId ?? null,
+      previousSessionId: input.previousLease?.sessionId ?? null,
+      attempts: input.attempts,
+      note: input.note,
+      errors: input.errors,
+    }, null, 2),
+    'utf8',
+  )
+  return tracePath
+}
+
+function describeCloudPoolError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
 }
 
 function parseRetryDelay(message: string, unit: 'second' | 'minute' | 'hour' | 'day'): number | null {
@@ -151,6 +221,210 @@ export function parseUsageLimitSignal(message: string, now = new Date()): UsageL
   return {
     message: trimmed,
     retryAt,
+  }
+}
+
+export function parseAuthInvalidSignal(message: string): AuthInvalidSignal | null {
+  const trimmed = trimString(message)
+  if (!trimmed) return null
+
+  const normalized = trimmed.toLowerCase()
+  const looksLikeAuthInvalid =
+    normalized.includes('deactivated_workspace') ||
+    normalized.includes('refresh_token_reused') ||
+    normalized.includes('invalid_grant') ||
+    normalized.includes('invalid refresh token')
+
+  if (!looksLikeAuthInvalid) return null
+
+  return {
+    message: trimmed,
+  }
+}
+
+export function getActiveCloudPoolSession(): PreparedCloudPoolSession | null {
+  return activeCloudPoolSession ?? (globalThis as CloudPoolGlobal).__GSD_ACTIVE_CLOUD_POOL_SESSION ?? null
+}
+
+function isUsableCloudPoolCredential(
+  credential: OpenAICodexCredential,
+  now = Date.now(),
+): boolean {
+  return credential.expires - now > minCloudPoolAccessTokenLifetimeMs
+}
+
+function formatCredentialFreshnessMessage(credential: OpenAICodexCredential, now = Date.now()): string {
+  const minutes = Math.round((credential.expires - now) / 60_000)
+  return `leased access token expired or near expiry (${minutes} min remaining)`
+}
+
+function excludeLeaseSession(config: CloudPoolConfig, sessionId: string | null): void {
+  if (!sessionId) return
+  config.excludedSessionIds = Array.from(new Set([...config.excludedSessionIds, sessionId]))
+}
+
+async function invalidateLease(
+  config: CloudPoolConfig,
+  lease: CloudPoolAcquireResponse,
+  input: {
+    outcome: 'auth_invalid' | 'usage_limited'
+    message: string
+    usageLimitRetryAt?: Date | null
+  },
+): Promise<void> {
+  await completeCloudPoolLease(config, lease.leaseId, {
+    outcome: input.outcome,
+    message: input.message,
+    ...(input.outcome === 'usage_limited'
+      ? { usageLimitRetryAt: input.usageLimitRetryAt ?? null }
+      : {}),
+  }).catch(async () => {
+    await releaseCloudPoolLease(
+      config,
+      lease.leaseId,
+      input.outcome === 'usage_limited' ? 'gsd_usage_limited' : 'gsd_auth_invalid',
+    ).catch(() => {})
+  })
+  excludeLeaseSession(config, lease.sessionId)
+}
+
+type CodexLeaseValidationResult =
+  | { outcome: 'healthy' }
+  | { outcome: 'auth_invalid'; message: string }
+  | { outcome: 'usage_limited'; message: string; retryAt: Date | null }
+  | { outcome: 'indeterminate'; message: string }
+
+function getCodexLeaseValidationBaseUrl(): string {
+  return normalizeUrlBase(
+    trimString(process.env.GSD_CLOUD_POOL_CODEX_BASE_URL) || defaultCodexLeaseValidationBaseUrl,
+  )
+}
+
+function shouldValidateOpenAICodexLease(): boolean {
+  const configured = trimString(process.env.GSD_CLOUD_POOL_VALIDATE_LEASES)
+  if (!configured) return true
+  return !/^(0|false|no)$/i.test(configured)
+}
+
+function resolveCodexLeaseValidationUrl(baseUrl: string): string {
+  const normalized = normalizeUrlBase(baseUrl)
+  if (normalized.endsWith('/codex/responses')) return normalized
+  if (normalized.endsWith('/codex')) return `${normalized}/responses`
+  return `${normalized}/codex/responses`
+}
+
+function formatCodexValidationError(
+  raw: string,
+  status: number,
+  statusText: string,
+  now = Date.now(),
+): string {
+  const trimmed = trimString(raw)
+  if (parseAuthInvalidSignal(trimmed)) return trimmed
+
+  let message = trimmed || statusText || `request failed with status ${status}`
+  try {
+    const parsed = JSON.parse(raw) as JsonRecord
+    const error =
+      parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)
+        ? (parsed.error as JsonRecord)
+        : null
+    const detail = parsed.detail
+
+    const errorCode = trimString(error?.code || error?.type)
+    if (/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(errorCode) || status === 429) {
+      const plan = trimString(error?.plan_type)
+      const resetAtRaw = error?.resets_at
+      const resetAt = typeof resetAtRaw === 'number' && Number.isFinite(resetAtRaw) ? resetAtRaw * 1_000 : null
+      const mins = resetAt != null ? Math.max(0, Math.round((resetAt - now) / 60_000)) : undefined
+      const when = mins !== undefined ? ` Try again in ~${mins} min.` : ''
+      return `You have hit your ChatGPT usage limit${plan ? ` (${plan.toLowerCase()} plan)` : ''}.${when}`.trim()
+    }
+
+    if (typeof error?.message === 'string' && error.message.trim()) {
+      message = error.message.trim()
+    } else if (typeof detail === 'string' && detail.trim()) {
+      message = detail.trim()
+    } else if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      message = JSON.stringify({ detail })
+    }
+  } catch {
+    // Keep the raw body as-is when the backend response is not JSON.
+  }
+
+  return message
+}
+
+async function validateOpenAICodexLease(
+  credential: OpenAICodexCredential,
+): Promise<CodexLeaseValidationResult> {
+  if (!shouldValidateOpenAICodexLease()) {
+    return { outcome: 'healthy' }
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), codexLeaseValidationTimeoutMs)
+
+  try {
+    const response = await fetch(resolveCodexLeaseValidationUrl(getCodexLeaseValidationBaseUrl()), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${credential.access}`,
+        'chatgpt-account-id': credential.accountId,
+        'OpenAI-Beta': 'responses=experimental',
+        originator: 'pi',
+        'User-Agent': `gsd/${process.env.GSD_VERSION || '0.0.0'} lease-validator`,
+        accept: 'text/event-stream',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gpt-5.4',
+        store: false,
+        stream: true,
+        instructions: 'Reply with OK.',
+        input: [{ role: 'user', content: [{ type: 'input_text', text: 'ping' }] }],
+        text: { verbosity: 'low' },
+        tool_choice: 'auto',
+        parallel_tool_calls: true,
+      }),
+      signal: controller.signal,
+    })
+
+    if (response.ok) {
+      await response.body?.cancel().catch(() => {})
+      return { outcome: 'healthy' }
+    }
+
+    const raw = await response.text().catch(() => '')
+    const message = formatCodexValidationError(raw, response.status, response.statusText)
+    const authSignal = parseAuthInvalidSignal(message)
+    if (authSignal) {
+      return {
+        outcome: 'auth_invalid',
+        message: authSignal.message,
+      }
+    }
+
+    const usageSignal = parseUsageLimitSignal(message)
+    if (usageSignal) {
+      return {
+        outcome: 'usage_limited',
+        message: usageSignal.message,
+        retryAt: usageSignal.retryAt,
+      }
+    }
+
+    return {
+      outcome: 'indeterminate',
+      message,
+    }
+  } catch (error) {
+    return {
+      outcome: 'indeterminate',
+      message: describeCloudPoolError(error),
+    }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -535,11 +809,14 @@ export async function prepareCloudPoolSession(
 ): Promise<PreparedCloudPoolSession> {
   const config = readCloudPoolConfig(cwd)
   if (!config) {
+    activeCloudPoolSession = null
+    delete (globalThis as CloudPoolGlobal).__GSD_ACTIVE_CLOUD_POOL_SESSION
     return {
       authStorage: AuthStorage.create(authPath),
       poolActive: false,
       preferredProvider: null,
       rotateOnUsageLimit: async () => false,
+      rotateOnAuthInvalid: async () => false,
       cleanup: async () => {},
     }
   }
@@ -549,16 +826,72 @@ export async function prepareCloudPoolSession(
     return buildPiOpenAICodexCredential(JSON.parse(snapshotText))
   }
 
-  let currentLease: CloudPoolAcquireResponse | null = await acquireCloudPoolLease(config)
-  let initialCredential: OpenAICodexCredential
-  try {
-    initialCredential = await readLeaseCredential(currentLease.leaseId)
-  } catch (error) {
-    await releaseCloudPoolLease(config, currentLease.leaseId, 'gsd_auth_snapshot_failed').catch(() => {})
-    throw error
+  const acquireUsableLease = async (): Promise<{
+    lease: CloudPoolAcquireResponse
+    credential: OpenAICodexCredential
+  }> => {
+    let lastError: Error | null = null
+
+    for (let attempt = 1; attempt <= maxCloudPoolLeaseAcquireAttempts; attempt += 1) {
+      if (attempt > 1) {
+        await sleep(Math.min(cloudPoolLeaseAcquireMaxDelayMs, (attempt - 1) * cloudPoolLeaseAcquireBaseDelayMs))
+      }
+
+      let lease: CloudPoolAcquireResponse | null = null
+      try {
+        lease = await acquireCloudPoolLease(config)
+        const credential = await readLeaseCredential(lease.leaseId)
+        if (isUsableCloudPoolCredential(credential)) {
+          const validation = await validateOpenAICodexLease(credential)
+          if (validation.outcome === 'healthy') {
+            return { lease, credential }
+          }
+
+          if (validation.outcome === 'auth_invalid' || validation.outcome === 'usage_limited') {
+            await invalidateLease(config, lease, {
+              outcome: validation.outcome,
+              message: validation.message,
+              ...(validation.outcome === 'usage_limited'
+                ? { usageLimitRetryAt: validation.retryAt }
+                : {}),
+            })
+            lastError = cloudPoolError(
+              `discarded pooled lease ${lease.leaseId} because ${validation.message}`,
+            )
+            continue
+          }
+
+          process.stderr.write(
+            `[gsd] Cloud pool lease ${lease.leaseId} health check was inconclusive: ${validation.message}. Proceeding with the lease.\n`,
+          )
+          return { lease, credential }
+        }
+
+        await invalidateLease(config, lease, {
+          outcome: 'auth_invalid',
+          message: formatCredentialFreshnessMessage(credential),
+        })
+        lastError = cloudPoolError(
+          `discarded pooled lease ${lease.leaseId} because ${formatCredentialFreshnessMessage(credential)}`,
+        )
+      } catch (error) {
+        if (lease) {
+          excludeLeaseSession(config, lease.sessionId)
+          await releaseCloudPoolLease(config, lease.leaseId, 'gsd_auth_snapshot_failed').catch(() => {})
+        }
+        lastError = error instanceof Error ? error : new Error(String(error))
+      }
+    }
+
+    throw lastError ?? cloudPoolError('failed to acquire a usable pooled credential')
   }
 
+  const initialLease = await acquireUsableLease()
+  let currentLease: CloudPoolAcquireResponse | null = initialLease.lease
+  const initialCredential: OpenAICodexCredential = initialLease.credential
+
   const authStorage = createCloudPoolAuthStorage(authPath, initialCredential)
+  clearCloudPoolRecoveryTrace(cwd)
   let renewTimer: NodeJS.Timeout | null = null
   let cleanedUp = false
   let rotationPromise: Promise<boolean> | null = null
@@ -575,53 +908,142 @@ export async function prepareCloudPoolSession(
     renewTimer = setInterval(() => {
       const leaseId = currentLease?.leaseId
       if (!leaseId) return
-      void renewCloudPoolLease(config, leaseId).catch((error) => {
-        const message = error instanceof Error ? error.message : String(error)
-        process.stderr.write(`[gsd] Cloud pool renew failed: ${message}\n`)
-      })
+      void renewCloudPoolLease(config, leaseId)
+        .then(async () => {
+          try {
+            const refreshedCredential = await readLeaseCredential(leaseId)
+            if (isUsableCloudPoolCredential(refreshedCredential)) {
+              authStorage.set('openai-codex', refreshedCredential)
+            } else {
+              process.stderr.write(
+                `[gsd] Cloud pool lease ${leaseId} returned ${formatCredentialFreshnessMessage(refreshedCredential)} during renew sync\n`,
+              )
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            process.stderr.write(`[gsd] Cloud pool credential sync failed: ${message}\n`)
+          }
+        })
+        .catch((error) => {
+          const message = error instanceof Error ? error.message : String(error)
+          process.stderr.write(`[gsd] Cloud pool renew failed: ${message}\n`)
+        })
     }, Math.max(1_000, Math.floor((config.leaseTtlSec * 1_000) / 3)))
   }
 
-  const rotateOnUsageLimit = async (message: string): Promise<boolean> => {
-    const signal = parseUsageLimitSignal(message)
-    if (!signal || cleanedUp) return false
+  const recoverLeaseAfterRotationFailure = async (input: {
+    outcome: 'usage_limited' | 'auth_invalid'
+    message: string
+    previousLease: CloudPoolAcquireResponse | null
+    note: string
+  }): Promise<boolean> => {
+    try {
+      const nextLease = await acquireUsableLease()
+      currentLease = nextLease.lease
+      authStorage.set('openai-codex', nextLease.credential)
+      clearCloudPoolRecoveryTrace(cwd)
+      startRenewTimer()
+      return true
+    } catch (error) {
+      const failureMessage = describeCloudPoolError(error)
+      const tracePath = writeCloudPoolRecoveryTrace(cwd, {
+        outcome: input.outcome,
+        message: input.message,
+        previousLease: input.previousLease,
+        note: input.note,
+        attempts: maxCloudPoolLeaseAcquireAttempts,
+        errors: [failureMessage],
+        poolId: config.poolId,
+      })
+      process.stderr.write(
+        `[gsd] Cloud pool ${input.outcome} recovery failed after ${maxCloudPoolLeaseAcquireAttempts} acquire attempts. See ${tracePath}\n`,
+      )
+      return false
+    }
+  }
+
+  const rotateLease = async (input: {
+    outcome: 'usage_limited' | 'auth_invalid'
+    message: string
+    usageLimitRetryAt?: Date | null
+  }): Promise<boolean> => {
+    if (cleanedUp) return false
     if (rotationPromise) return rotationPromise
 
     rotationPromise = (async () => {
       const exhaustedLease = currentLease
-      if (!exhaustedLease) return false
-
       stopRenewTimer()
+      if (!exhaustedLease) {
+        return recoverLeaseAfterRotationFailure({
+          outcome: input.outcome,
+          message: input.message,
+          previousLease: null,
+          note: 'rotation_requested_without_active_lease',
+        })
+      }
+
       try {
         await completeCloudPoolLease(config, exhaustedLease.leaseId, {
-          outcome: 'usage_limited',
-          message: signal.message,
-          usageLimitRetryAt: signal.retryAt,
+          outcome: input.outcome,
+          message: input.message,
+          ...(input.outcome === 'usage_limited'
+            ? { usageLimitRetryAt: input.usageLimitRetryAt ?? null }
+            : {}),
         })
       } catch (error) {
         currentLease = exhaustedLease
         startRenewTimer()
-        throw error
+        const failureMessage = describeCloudPoolError(error)
+        const tracePath = writeCloudPoolRecoveryTrace(cwd, {
+          outcome: input.outcome,
+          message: input.message,
+          previousLease: exhaustedLease,
+          note: `lease_completion_failed: ${failureMessage}`,
+          attempts: 0,
+          errors: [failureMessage],
+          poolId: config.poolId,
+        })
+        process.stderr.write(
+          `[gsd] Cloud pool ${input.outcome} recovery could not complete the exhausted lease. See ${tracePath}\n`,
+        )
+        return false
       }
 
       currentLease = null
-      if (exhaustedLease.sessionId) {
-        config.excludedSessionIds = Array.from(
-          new Set([...config.excludedSessionIds, exhaustedLease.sessionId]),
-        )
-      }
+      excludeLeaseSession(config, exhaustedLease.sessionId)
 
-      const nextLease = await acquireCloudPoolLease(config)
-      const nextCredential = await readLeaseCredential(nextLease.leaseId)
-      currentLease = nextLease
-      authStorage.set('openai-codex', nextCredential)
-      startRenewTimer()
-      return true
+      return recoverLeaseAfterRotationFailure({
+        outcome: input.outcome,
+        message: input.message,
+        previousLease: exhaustedLease,
+        note: 'replacement_lease_required',
+      })
     })().finally(() => {
       rotationPromise = null
     })
 
     return rotationPromise
+  }
+
+  const rotateOnUsageLimit = async (message: string): Promise<boolean> => {
+    const signal = parseUsageLimitSignal(message)
+    if (!signal) return false
+
+    return rotateLease({
+      outcome: 'usage_limited',
+      message: signal.message,
+      usageLimitRetryAt: signal.retryAt,
+    })
+  }
+
+  const rotateOnAuthInvalid = async (message: string): Promise<boolean> => {
+    const signal = parseAuthInvalidSignal(message)
+    if (!signal) return false
+
+    return rotateLease({
+      outcome: 'auth_invalid',
+      message: signal.message,
+    })
   }
 
   const cleanup = async () => {
@@ -634,14 +1056,24 @@ export async function prepareCloudPoolSession(
     if (leaseId) {
       await releaseCloudPoolLease(config, leaseId, 'gsd_exit').catch(() => {})
     }
+    if (activeCloudPoolSession === preparedSession) {
+      activeCloudPoolSession = null
+    }
+    if ((globalThis as CloudPoolGlobal).__GSD_ACTIVE_CLOUD_POOL_SESSION === preparedSession) {
+      delete (globalThis as CloudPoolGlobal).__GSD_ACTIVE_CLOUD_POOL_SESSION
+    }
   }
 
-  startRenewTimer()
-  return {
+  const preparedSession: PreparedCloudPoolSession = {
     authStorage,
     poolActive: true,
     preferredProvider: 'openai-codex',
     rotateOnUsageLimit,
+    rotateOnAuthInvalid,
     cleanup,
   }
+  startRenewTimer()
+  activeCloudPoolSession = preparedSession
+  ;(globalThis as CloudPoolGlobal).__GSD_ACTIVE_CLOUD_POOL_SESSION = preparedSession
+  return preparedSession
 }
