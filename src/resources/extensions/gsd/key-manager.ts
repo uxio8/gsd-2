@@ -111,7 +111,8 @@ export function describeCredential(cred: AuthCredential): string {
  * Get the auth.json path.
  */
 export function getAuthPath(): string {
-  return join(process.env.HOME ?? "~", ".gsd", "agent", "auth.json");
+  return process.env.GSD_AUTH_FILE_PATH?.trim()
+    || join(process.env.HOME ?? "~", ".gsd", "agent", "auth.json");
 }
 
 /**

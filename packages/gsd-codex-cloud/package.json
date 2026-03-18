@@ -1,0 +1,28 @@
+{
+  "name": "@uxio/gsd-codex-cloud",
+  "version": "0.1.0",
+  "description": "External Codex cloud pool launcher for GSD",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "gsd-cloud": "./dist/bin/gsd-cloud.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./extension": {
+      "types": "./dist/extension/index.d.ts",
+      "import": "./dist/extension/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@gsd/pi-coding-agent": "*",
+    "proper-lockfile": "^4.1.2"
+  }
+}

@@ -197,6 +197,27 @@ Step mode is the on-ramp. Auto mode is the highway.
 npm install -g gsd-pi
 ```
 
+### Optional: `gsd-cloud` for external Codex pool accounts
+
+`gsd` stays unchanged. If you want OpenAI Codex credentials to come from an external
+`codex-pool-cloud` service instead of the local `auth.json`, use the separate
+`gsd-cloud` launcher from [`@uxio/gsd-codex-cloud`](./packages/gsd-codex-cloud/).
+
+It expects the same pool env vars used by the previous in-core integration:
+
+```bash
+export GSD_CLOUD_POOL_URL=https://pool.example.com
+export GSD_CLOUD_POOL_TOKEN=...
+export GSD_CLOUD_POOL_SLUG=main
+
+gsd-cloud
+gsd-cloud headless query
+```
+
+`gsd-cloud` keeps your real `~/.gsd/agent/auth.json` intact, builds a temporary
+runtime auth file for `openai-codex`, and passes it into GSD through
+`GSD_AUTH_FILE_PATH`.
+
 ### Log in to a provider
 
 First, choose your LLM provider:
