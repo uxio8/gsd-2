@@ -57,15 +57,12 @@ function resolveCacheRetention(cacheRetention?: CacheRetention): CacheRetention 
 
 /**
  * Get prompt cache retention based on cacheRetention and base URL.
- * Only applies to direct OpenAI API calls (api.openai.com).
+ * Temporarily disabled because some OpenAI-backed endpoints reject the field
+ * even when the SDK types still expose it.
  */
 function getPromptCacheRetention(baseUrl: string, cacheRetention: CacheRetention): "24h" | undefined {
-	if (cacheRetention !== "long") {
-		return undefined;
-	}
-	if (baseUrl.includes("api.openai.com")) {
-		return "24h";
-	}
+	void baseUrl;
+	void cacheRetention;
 	return undefined;
 }
 
@@ -215,9 +212,12 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 		input: messages,
 		stream: true,
 		prompt_cache_key: cacheRetention === "none" ? undefined : options?.sessionId,
-		prompt_cache_retention: getPromptCacheRetention(model.baseUrl, cacheRetention),
 		store: false,
 	};
+	const promptCacheRetention = getPromptCacheRetention(model.baseUrl, cacheRetention);
+	if (promptCacheRetention !== undefined) {
+		params.prompt_cache_retention = promptCacheRetention;
+	}
 
 	if (options?.maxTokens) {
 		params.max_output_tokens = options?.maxTokens;
@@ -272,6 +272,10 @@ function getServiceTierCostMultiplier(serviceTier: ResponseCreateParamsStreaming
 			return 1;
 	}
 }
+
+export const __testInternals = {
+	buildParams,
+};
 
 function applyServiceTierPricing(usage: Usage, serviceTier: ResponseCreateParamsStreaming["service_tier"] | undefined) {
 	const multiplier = getServiceTierCostMultiplier(serviceTier);
